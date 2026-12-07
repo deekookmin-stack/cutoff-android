@@ -36,6 +36,10 @@ class SkipService : Service() {
     private var idleSince = System.currentTimeMillis()
     private var active = false
 
+    // Jump tracking
+    private var jumpAt = 0L
+    private var jumpTries = 0
+
     // Scrobble tracking
     private var curId: String? = null
     private var curStart = 0L
@@ -48,6 +52,7 @@ class SkipService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Spotify.init(this)
         Lastfm.init(this)
+        Jump.init(this)
         val channelId = "cutoff"
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
@@ -154,6 +159,7 @@ class SkipService : Service() {
     }
 
     // Shared logic for both modes. Returns how long to sleep.
+    // skip(true) presses Next. skip(false) jumps to the end of the song.
     private fun decide(
         id: String,
         name: String,
@@ -164,10 +170,11 @@ class SkipService : Service() {
         cut: Long,
         playing: Boolean,
         fast: Boolean,
-        skip: () -> Long?
+        skip: (Boolean) -> Long?
     ): Long {
         if (skippedId != null && (skippedId != id || pos < cut - 3000)) {
             skippedId = null
+            jumpTries = 0
         }
         if (!playing) {
             setStatus("Spotify is paused")
@@ -193,19 +200,43 @@ class SkipService : Service() {
         }
 
         if (id == skippedId) {
-            setStatus("Skipping…")
-            return 1000L
+            // Did the jump actually happen? If not, try again.
+            if (Jump.enabled && dur > 0 &&
+                pos < dur - Jump.gap * 1000L - 4000L &&
+                System.currentTimeMillis() - jumpAt > 4000L &&
+                jumpTries < 3
+            ) {
+                jumpTries++
+                skippedId = null
+            } else {
+                setStatus(if (Jump.enabled) "Finishing the song…" else "Skipping…")
+                return 1000L
+            }
         }
+
         val remaining = cut - pos
         if (remaining <= 400) {
-            val failSleep = skip()
+            // Almost over already: let the song end by itself.
+            if (Jump.enabled && dur - Jump.gap * 1000L - pos <= 1500L) {
+                skippedId = id
+                jumpAt = System.currentTimeMillis()
+                return 1000L
+            }
+            val useNext = !Jump.enabled || jumpTries >= 2
+            val failSleep = skip(useNext)
             if (failSleep != null) return failSleep
             skippedId = id
-            Spotify.lastSkip = "Last skip: $name (${now()})"
+            jumpAt = System.currentTimeMillis()
+            // The song's position leaps ahead, but you only heard up to the cutoff.
+            if (Jump.enabled && cut < thr) scrobbledId = id
+            Spotify.lastSkip =
+                (if (useNext) "Last skip: " else "Last jump: ") + name + " (${now()})"
             return 800L
         }
+
         val tag = if (fast) "Watching (notification mode)" else "Watching (server mode)"
-        setStatus("$tag: $name (skips at ${fmt(cut)})")
+        val verb = if (Jump.enabled) "jumps to the end" else "skips"
+        setStatus("$tag: $name ($verb at ${fmt(cut)})")
 
         val cap = if (fast) 3000L else 10000L
         val lead = if (fast) 150L else 300L
@@ -273,9 +304,10 @@ class SkipService : Service() {
         if (pos < 0) pos = 0
         if (dur > 0 && pos > dur) pos = dur
         val cut = dur * Spotify.percent / 100
+        val target = (dur - Jump.gap * 1000L).coerceAtLeast(0L)
 
-        return decide(id, name, artist, album, dur, pos, cut, playing, true) {
-            c.transportControls.skipToNext()
+        return decide(id, name, artist, album, dur, pos, cut, playing, true) { useNext ->
+            if (useNext) c.transportControls.skipToNext() else c.transportControls.seekTo(target)
             null
         }
     }
@@ -324,9 +356,14 @@ class SkipService : Service() {
         val arr = item.optJSONArray("artists")
         val artist = if (arr != null && arr.length() > 0) arr.getJSONObject(0).optString("name") else ""
         val album = item.optJSONObject("album")?.optString("name") ?: ""
+        val target = (dur - Jump.gap * 1000L).coerceAtLeast(0L)
 
-        return decide(id, name, artist, album, dur, pos, cut, playing, false) {
-            val s = Spotify.api("POST", "/me/player/next")
+        return decide(id, name, artist, album, dur, pos, cut, playing, false) { useNext ->
+            val s = if (useNext) {
+                Spotify.api("POST", "/me/player/next")
+            } else {
+                Spotify.api("PUT", "/me/player/seek?position_ms=$target")
+            }
             when (s.code) {
                 200, 204 -> null
                 403 -> {

@@ -54,6 +54,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         Spotify.init(this)
         Lastfm.init(this)
+        Jump.init(this)
         buildUi()
         handleIntent(intent)
         refresh()
@@ -123,6 +124,38 @@ class MainActivity : Activity() {
                     "Off: asks Spotify's servers. Needs the login below.", 13f
             )
         )
+
+        // Jump to the end
+        val jumpSwitch = Switch(this).apply {
+            text = "Jump to the end instead of skipping"
+            textSize = 16f
+            setPadding(0, dp(8), 0, dp(8))
+            isChecked = Jump.enabled
+            setOnCheckedChangeListener { _, checked -> Jump.enabled = checked }
+        }
+        root.addView(jumpSwitch)
+        root.addView(
+            tv(
+                "On: at your cutoff, the song jumps to its last few seconds and finishes by itself, " +
+                    "so Spotify logs it as a finished song (this is what stats.fm counts).\n" +
+                    "Off: the song is skipped with Next.", 13f
+            )
+        )
+        val gapTv = tv("Seconds left on the song: ${Jump.gap}", 14f, true)
+        val gapSeek = SeekBar(this).apply {
+            max = 8
+            progress = Jump.gap - 2
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    Jump.gap = p + 2
+                    gapTv.text = "Seconds left on the song: ${p + 2}"
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        root.addView(gapTv)
+        root.addView(gapSeek)
 
         // Last.fm
         val lfSwitch = Switch(this).apply {
